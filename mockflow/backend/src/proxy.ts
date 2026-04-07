@@ -1,0 +1,365 @@
+import http from 'http';
+import https from 'https';
+import net from 'net';
+import { URL } from 'url';
+import { getDb } from './db';
+import { wsManager } from './websocket';
+
+interface MockRule {
+  id: number;
+  user_id: number;
+  url_pattern: string;
+  match_type: string;
+  method: string | null;
+  is_active: number;
+  active_version_id: number | null;
+  delay_ms: number;
+  condition_field_type: string | null;
+  condition_field_key: string | null;
+  condition_field_value: string | null;
+}
+
+interface MockVersion {
+  id: number;
+  rule_id: number;
+  response_status: number;
+  response_headers: string;
+  response_body: string;
+}
+
+function matchUrlPattern(pattern: string, url: string, matchType: string): boolean {
+  const urlPath = url.split('?')[0];
+  const patternPath = pattern.split('?')[0];
+
+  if (matchType === 'exact') {
+    return urlPath === patternPath || url === pattern;
+  } else if (matchType === 'wildcard') {
+    // Convert wildcard pattern to regex
+    const regexStr = patternPath.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${regexStr}$`).test(urlPath);
+  } else if (matchType === 'regex') {
+    try {
+      return new RegExp(pattern).test(url);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function checkCondition(
+  rule: MockRule,
+  requestHeaders: Record<string, string>,
+  requestBody: string | null
+): boolean {
+  if (!rule.condition_field_type || !rule.condition_field_key || !rule.condition_field_value) {
+    return true;
+  }
+
+  if (rule.condition_field_type === 'header') {
+    const value = requestHeaders[rule.condition_field_key.toLowerCase()] || '';
+    return value === rule.condition_field_value;
+  } else if (rule.condition_field_type === 'body') {
+    if (!requestBody) return false;
+    try {
+      const body = JSON.parse(requestBody);
+      const value = body[rule.condition_field_key];
+      return String(value) === rule.condition_field_value;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface MockMatch {
+  rule: MockRule;
+  version: MockVersion;
+}
+
+export function findMatchingMock(
+  userId: number,
+  method: string,
+  url: string,
+  requestHeaders: Record<string, string>,
+  requestBody: string | null
+): MockMatch | null {
+  const db = getDb();
+  const rules = db.prepare(
+    'SELECT * FROM mock_rules WHERE user_id = ? AND is_active = 1'
+  ).all(userId) as MockRule[];
+
+  for (const rule of rules) {
+    if (rule.method && rule.method.toUpperCase() !== method.toUpperCase()) continue;
+    if (!matchUrlPattern(rule.url_pattern, url, rule.match_type)) continue;
+    if (!checkCondition(rule, requestHeaders, requestBody)) continue;
+
+    // Get active version
+    let version: MockVersion | undefined;
+    if (rule.active_version_id) {
+      version = db.prepare(
+        'SELECT * FROM mock_versions WHERE id = ? AND rule_id = ?'
+      ).get(rule.active_version_id, rule.id) as MockVersion | undefined;
+    }
+    if (!version) {
+      version = db.prepare(
+        'SELECT * FROM mock_versions WHERE rule_id = ? ORDER BY created_at DESC LIMIT 1'
+      ).get(rule.id) as MockVersion | undefined;
+    }
+
+    if (version) {
+      return { rule, version };
+    }
+  }
+
+  return null;
+}
+
+async function saveRequestLog(data: {
+  userId: number | null;
+  sessionId: string | null;
+  method: string;
+  url: string;
+  requestHeaders: Record<string, string>;
+  requestBody: string | null;
+  responseStatus: number | null;
+  responseHeaders: Record<string, string>;
+  responseBody: string | null;
+  durationMs: number | null;
+  isMocked: boolean;
+  mockId: number | null;
+  dnsMs?: number;
+  connectMs?: number;
+  ttfbMs?: number;
+}): Promise<number> {
+  const db = getDb();
+  const result = db.prepare(`
+    INSERT INTO request_logs
+      (user_id, session_id, method, url, path, request_headers, request_body,
+       response_status, response_headers, response_body, duration_ms, is_mocked, mock_id,
+       dns_ms, connect_ms, ttfb_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    data.userId,
+    data.sessionId,
+    data.method,
+    data.url,
+    new URL(data.url.startsWith('http') ? data.url : `http://x${data.url}`).pathname,
+    JSON.stringify(data.requestHeaders),
+    data.requestBody,
+    data.responseStatus,
+    JSON.stringify(data.responseHeaders),
+    data.responseBody,
+    data.durationMs,
+    data.isMocked ? 1 : 0,
+    data.mockId,
+    data.dnsMs ?? null,
+    data.connectMs ?? null,
+    data.ttfbMs ?? null,
+  );
+  return result.lastInsertRowid as number;
+}
+
+export function createProxyServer(): http.Server {
+  const proxyServer = http.createServer(async (clientReq, clientRes) => {
+    const startTime = Date.now();
+
+    // Parse the target URL from the request
+    let targetUrl: URL;
+    try {
+      if (clientReq.url!.startsWith('http')) {
+        targetUrl = new URL(clientReq.url!);
+      } else {
+        clientRes.writeHead(400);
+        clientRes.end('Bad Request: URL must be absolute');
+        return;
+      }
+    } catch {
+      clientRes.writeHead(400);
+      clientRes.end('Bad Request: Invalid URL');
+      return;
+    }
+
+    // Collect request body
+    const bodyChunks: Buffer[] = [];
+    clientReq.on('data', (chunk) => bodyChunks.push(chunk));
+    await new Promise<void>((resolve) => clientReq.on('end', resolve));
+    const requestBody = bodyChunks.length > 0 ? Buffer.concat(bodyChunks).toString('utf8') : null;
+
+    const requestHeaders: Record<string, string> = {};
+    for (const [key, val] of Object.entries(clientReq.headers)) {
+      if (val) requestHeaders[key.toLowerCase()] = Array.isArray(val) ? val.join(', ') : val;
+    }
+
+    // Remove proxy-specific headers
+    delete requestHeaders['proxy-connection'];
+    delete requestHeaders['proxy-authorization'];
+
+    // Try to identify the user by session or auth token
+    let userId: number | null = null;
+    let sessionId: string | null = null;
+
+    const sessionHeader = requestHeaders['x-mockflow-session'];
+    if (sessionHeader) {
+      const db = getDb();
+      const session = db.prepare(
+        'SELECT user_id FROM device_sessions WHERE session_id = ?'
+      ).get(sessionHeader) as { user_id: number } | undefined;
+      if (session) {
+        userId = session.user_id;
+        sessionId = sessionHeader;
+      }
+    }
+
+    // Check for mock match
+    const mockMatch = userId ? findMatchingMock(
+      userId,
+      clientReq.method || 'GET',
+      targetUrl.toString(),
+      requestHeaders,
+      requestBody
+    ) : null;
+
+    if (mockMatch) {
+      // Apply delay
+      if (mockMatch.rule.delay_ms > 0) {
+        await new Promise((resolve) => setTimeout(resolve, mockMatch.rule.delay_ms));
+      }
+
+      const responseHeaders = JSON.parse(mockMatch.version.response_headers);
+      clientRes.writeHead(mockMatch.version.response_status, responseHeaders);
+      clientRes.end(mockMatch.version.response_body);
+
+      const durationMs = Date.now() - startTime;
+      const logId = await saveRequestLog({
+        userId,
+        sessionId,
+        method: clientReq.method || 'GET',
+        url: targetUrl.toString(),
+        requestHeaders,
+        requestBody,
+        responseStatus: mockMatch.version.response_status,
+        responseHeaders,
+        responseBody: mockMatch.version.response_body,
+        durationMs,
+        isMocked: true,
+        mockId: mockMatch.version.id,
+      });
+
+      if (userId) {
+        const db = getDb();
+        const log = db.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
+        await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+      }
+      return;
+    }
+
+    // Forward the request to the target
+    const isHttps = targetUrl.protocol === 'https:';
+    const lib = isHttps ? https : http;
+
+    const connectStart = Date.now();
+    let ttfbMs: number | undefined;
+
+    const options: http.RequestOptions = {
+      hostname: targetUrl.hostname,
+      port: targetUrl.port || (isHttps ? 443 : 80),
+      path: targetUrl.pathname + targetUrl.search,
+      method: clientReq.method,
+      headers: { ...requestHeaders, host: targetUrl.host },
+    };
+
+    const proxyReq = lib.request(options, (proxyRes) => {
+      ttfbMs = Date.now() - connectStart;
+
+      const responseChunks: Buffer[] = [];
+      proxyRes.on('data', (chunk) => responseChunks.push(chunk));
+      proxyRes.on('end', async () => {
+        const responseBody = Buffer.concat(responseChunks).toString('utf8');
+        const responseHeaders: Record<string, string> = {};
+        for (const [key, val] of Object.entries(proxyRes.headers)) {
+          if (val) responseHeaders[key] = Array.isArray(val) ? val.join(', ') : val;
+        }
+
+        // Remove transfer-encoding since we buffer the whole body
+        delete responseHeaders['transfer-encoding'];
+
+        clientRes.writeHead(proxyRes.statusCode || 200, responseHeaders);
+        clientRes.end(responseBody);
+
+        const durationMs = Date.now() - startTime;
+        const logId = await saveRequestLog({
+          userId,
+          sessionId,
+          method: clientReq.method || 'GET',
+          url: targetUrl.toString(),
+          requestHeaders,
+          requestBody,
+          responseStatus: proxyRes.statusCode || 200,
+          responseHeaders,
+          responseBody,
+          durationMs,
+          isMocked: false,
+          mockId: null,
+          connectMs: ttfbMs,
+          ttfbMs,
+        });
+
+        if (userId) {
+          const db = getDb();
+          const log = db.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
+          await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+        }
+      });
+    });
+
+    proxyReq.on('error', async (err) => {
+      clientRes.writeHead(502);
+      clientRes.end(`Proxy Error: ${err.message}`);
+
+      await saveRequestLog({
+        userId,
+        sessionId,
+        method: clientReq.method || 'GET',
+        url: targetUrl.toString(),
+        requestHeaders,
+        requestBody,
+        responseStatus: 502,
+        responseHeaders: {},
+        responseBody: err.message,
+        durationMs: Date.now() - startTime,
+        isMocked: false,
+        mockId: null,
+      });
+    });
+
+    if (requestBody) {
+      proxyReq.write(requestBody);
+    }
+    proxyReq.end();
+  });
+
+  // Handle CONNECT (for HTTPS tunneling)
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    const [host, portStr] = (req.url || '').split(':');
+    const port = parseInt(portStr) || 443;
+
+    const serverSocket = net.connect(port, host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      serverSocket.write(head);
+      serverSocket.pipe(clientSocket);
+      clientSocket.pipe(serverSocket);
+    });
+
+    serverSocket.on('error', () => {
+      clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      clientSocket.end();
+    });
+
+    clientSocket.on('error', () => {
+      serverSocket.destroy();
+    });
+  });
+
+  return proxyServer;
+}

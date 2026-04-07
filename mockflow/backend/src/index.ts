@@ -1,0 +1,85 @@
+import express from 'express';
+import cors from 'cors';
+import http from 'http';
+import { WebSocketServer } from 'ws';
+import { getDb } from './db';
+import { wsManager } from './websocket';
+import { createProxyServer } from './proxy';
+
+import authRouter from './routes/auth';
+import devicesRouter from './routes/devices';
+import requestsRouter from './routes/requests';
+import mocksRouter from './routes/mocks';
+import rulesRouter from './routes/rules';
+import aiRouter from './routes/ai';
+
+const API_PORT = parseInt(process.env.PORT || '8000');
+const PROXY_PORT = parseInt(process.env.PROXY_PORT || '8001');
+
+// ── Initialize database ──────────────────────────────────────────────────
+getDb(); // This triggers schema creation
+
+// ── Express API server ───────────────────────────────────────────────────
+const app = express();
+
+app.use(cors({
+  origin: ['http://localhost:3000', 'http://127.0.0.1:3000'],
+  credentials: true,
+}));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.text({ limit: '10mb' }));
+
+// ── API Routes ───────────────────────────────────────────────────────────
+app.use('/api/auth', authRouter);
+app.use('/api/devices', devicesRouter);
+app.use('/api/requests', requestsRouter);
+app.use('/api/mocks', mocksRouter);
+app.use('/api/rules', rulesRouter);
+app.use('/api/ai', aiRouter);
+
+// Health check
+app.get('/health', (_, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
+
+// ── HTTP Server + WebSocket ──────────────────────────────────────────────
+const server = http.createServer(app);
+
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+// Patch the wss to accept paths /ws/dashboard and /ws/device by routing the upgrade
+const wssAll = new WebSocketServer({ noServer: true });
+wsManager.initialize(wssAll);
+
+server.on('upgrade', (req, socket, head) => {
+  const url = req.url || '';
+  if (url.startsWith('/ws/dashboard') || url.startsWith('/ws/device')) {
+    wssAll.handleUpgrade(req, socket as import('net').Socket, head, (ws) => {
+      wssAll.emit('connection', ws, req);
+    });
+  } else {
+    socket.destroy();
+  }
+});
+
+// Close the unused wss
+wss.close();
+
+server.listen(API_PORT, () => {
+  console.log(`✅ MockFlow API server running at http://localhost:${API_PORT}`);
+  console.log(`   WebSocket dashboard: ws://localhost:${API_PORT}/ws/dashboard?token=<jwt>`);
+  console.log(`   WebSocket device:    ws://localhost:${API_PORT}/ws/device?token=<pairing_token>`);
+});
+
+// ── HTTP Proxy server ────────────────────────────────────────────────────
+const proxyServer = createProxyServer();
+proxyServer.listen(PROXY_PORT, () => {
+  console.log(`✅ MockFlow Proxy server running at http://localhost:${PROXY_PORT}`);
+  console.log(`   Usage: curl -x http://localhost:${PROXY_PORT} https://httpbin.org/get`);
+});
+
+// Handle graceful shutdown
+process.on('SIGINT', () => {
+  console.log('\nShutting down...');
+  server.close();
+  proxyServer.close();
+  process.exit(0);
+});
