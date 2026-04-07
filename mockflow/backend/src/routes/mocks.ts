@@ -370,10 +370,20 @@ router.post('/from-request', requireAuth, (req: AuthRequest, res: Response): voi
     return;
   }
 
+  // Use the URL pathname as the default pattern with wildcard matching
+  // e.g. "http://example.com/api/users/123?foo=bar" → "/api/users/123"
+  let urlPattern: string;
+  try {
+    const parsedUrl = new URL(log['url'] as string);
+    urlPattern = parsedUrl.pathname;
+  } catch {
+    urlPattern = (log['url'] as string).split('?')[0];
+  }
+
   const ruleResult = db.prepare(`
     INSERT INTO mock_rules (user_id, name, url_pattern, match_type, method)
-    VALUES (?, ?, ?, 'exact', ?)
-  `).run(req.userId!, name, log['url'] as string, log['method'] as string);
+    VALUES (?, ?, ?, 'wildcard', ?)
+  `).run(req.userId!, name, urlPattern, log['method'] as string);
 
   const ruleId = ruleResult.lastInsertRowid;
 

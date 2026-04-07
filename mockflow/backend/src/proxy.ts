@@ -229,6 +229,39 @@ export function createProxyServer(): http.Server {
       }
     }
 
+    // Check exclusion domains: if the target host is in the user's exclusion list, forward silently
+    if (userId) {
+      const db = getDb();
+      const settings = db.prepare(
+        'SELECT exclusion_domains FROM user_settings WHERE user_id = ?'
+      ).get(userId) as { exclusion_domains: string } | undefined;
+      if (settings) {
+        const exclusions: string[] = JSON.parse(settings.exclusion_domains);
+        const targetHost = targetUrl.hostname.toLowerCase();
+        const isExcluded = exclusions.some(
+          (domain) => targetHost === domain || targetHost.endsWith(`.${domain}`)
+        );
+        if (isExcluded) {
+          // Forward the request as a transparent proxy without logging
+          const libExcl = targetUrl.protocol === 'https:' ? https : http;
+          const exclReq = libExcl.request({
+            hostname: targetUrl.hostname,
+            port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+            path: targetUrl.pathname + targetUrl.search,
+            method: clientReq.method,
+            headers: { ...requestHeaders, host: targetUrl.host },
+          }, (exclRes) => {
+            clientRes.writeHead(exclRes.statusCode || 200, exclRes.headers as Record<string, string>);
+            exclRes.pipe(clientRes);
+          });
+          exclReq.on('error', () => { clientRes.writeHead(502); clientRes.end('Proxy Error'); });
+          if (requestBody) exclReq.write(requestBody);
+          exclReq.end();
+          return;
+        }
+      }
+    }
+
     // Check for mock match
     const mockMatch = userId ? findMatchingMock(
       userId,
@@ -280,8 +313,9 @@ export function createProxyServer(): http.Server {
     const isHttps = targetUrl.protocol === 'https:';
     const lib = isHttps ? https : http;
 
-    const connectStart = Date.now();
-    let ttfbMs: number | undefined;
+    const requestStartTime = Date.now();
+    let socketConnectedAt: number | undefined;   // when TCP connection is established
+    let firstByteAt: number | undefined;          // when first response byte arrives
 
     const options: http.RequestOptions = {
       hostname: targetUrl.hostname,
@@ -292,7 +326,7 @@ export function createProxyServer(): http.Server {
     };
 
     const proxyReq = lib.request(options, (proxyRes) => {
-      ttfbMs = Date.now() - connectStart;
+      firstByteAt = Date.now();
 
       const responseChunks: Buffer[] = [];
       proxyRes.on('data', (chunk) => responseChunks.push(chunk));
@@ -310,6 +344,10 @@ export function createProxyServer(): http.Server {
         clientRes.end(responseBody);
 
         const durationMs = Date.now() - startTime;
+        // Compute timing metrics relative to request start
+        const connectMs = socketConnectedAt != null ? socketConnectedAt - requestStartTime : undefined;
+        const ttfbMs = firstByteAt != null ? firstByteAt - requestStartTime : undefined;
+
         const logId = await saveRequestLog({
           userId,
           sessionId,
@@ -323,7 +361,7 @@ export function createProxyServer(): http.Server {
           durationMs,
           isMocked: false,
           mockId: null,
-          connectMs: ttfbMs,
+          connectMs,
           ttfbMs,
         });
 
@@ -338,6 +376,13 @@ export function createProxyServer(): http.Server {
             await wsManager.broadcastToAll({ type: 'new_request', log });
           }
         }
+      });
+    });
+
+    // Capture TCP connection timestamp via socket 'connect' event
+    proxyReq.on('socket', (socket) => {
+      socket.on('connect', () => {
+        socketConnectedAt = Date.now();
       });
     });
 
@@ -368,15 +413,67 @@ export function createProxyServer(): http.Server {
   });
 
   // Handle CONNECT (for HTTPS tunneling)
-  proxyServer.on('connect', (req, clientSocket, head) => {
+  // We log the CONNECT tunnel itself; content is encrypted and cannot be inspected
+  proxyServer.on('connect', async (req, clientSocket, head) => {
     const [host, portStr] = (req.url || '').split(':');
     const port = parseInt(portStr) || 443;
+    const tunnelUrl = `https://${host}${port !== 443 ? `:${port}` : ''}`;
+    const connectStart = Date.now();
 
-    const serverSocket = net.connect(port, host, () => {
+    // Identify user from request headers
+    let userId: number | null = null;
+    let sessionId: string | null = null;
+    const sessionHeader = (req.headers['x-mockflow-session'] as string) || '';
+    if (sessionHeader) {
+      const db = getDb();
+      const session = db.prepare(
+        'SELECT user_id FROM device_sessions WHERE session_id = ?'
+      ).get(sessionHeader) as { user_id: number } | undefined;
+      if (session) {
+        userId = session.user_id;
+        sessionId = sessionHeader;
+      }
+    }
+
+    const serverSocket = net.connect(port, host, async () => {
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       serverSocket.write(head);
       serverSocket.pipe(clientSocket);
       clientSocket.pipe(serverSocket);
+    });
+
+    serverSocket.on('close', async () => {
+      // Log the CONNECT tunnel as a HTTPS entry (body is encrypted / not available)
+      const durationMs = Date.now() - connectStart;
+      try {
+        const requestHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v) requestHeaders[k] = Array.isArray(v) ? v.join(', ') : v;
+        }
+        const logId = await saveRequestLog({
+          userId,
+          sessionId,
+          method: 'CONNECT',
+          url: tunnelUrl,
+          requestHeaders,
+          requestBody: null,
+          responseStatus: 200,
+          responseHeaders: {},
+          responseBody: '[HTTPS tunnel — content encrypted]',
+          durationMs,
+          isMocked: false,
+          mockId: null,
+        });
+        const db2 = getDb();
+        const log = db2.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
+        if (userId) {
+          await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+        } else {
+          await wsManager.broadcastToAll({ type: 'new_request', log });
+        }
+      } catch {
+        // Non-critical: logging failure should not crash the proxy
+      }
     });
 
     serverSocket.on('error', () => {

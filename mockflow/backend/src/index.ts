@@ -12,6 +12,7 @@ import requestsRouter from './routes/requests';
 import mocksRouter from './routes/mocks';
 import rulesRouter from './routes/rules';
 import aiRouter from './routes/ai';
+import settingsRouter from './routes/settings';
 
 const API_PORT = parseInt(process.env.PORT || '8000');
 const PROXY_PORT = parseInt(process.env.PROXY_PORT || '8001');
@@ -36,6 +37,7 @@ app.use('/api/requests', requestsRouter);
 app.use('/api/mocks', mocksRouter);
 app.use('/api/rules', rulesRouter);
 app.use('/api/ai', aiRouter);
+app.use('/api/settings', settingsRouter);
 
 // Health check
 app.get('/health', (_, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));

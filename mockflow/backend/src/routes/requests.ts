@@ -18,7 +18,8 @@ router.get('/', requireAuth, (req: AuthRequest, res: Response): void => {
     limit = '100',
   } = req.query as Record<string, string>;
 
-  let query = 'SELECT * FROM request_logs WHERE user_id = ?';
+  // Show logs belonging to this user OR anonymous proxy logs (user_id IS NULL)
+  let query = 'SELECT * FROM request_logs WHERE (user_id = ? OR user_id IS NULL)';
   const params: unknown[] = [req.userId!];
 
   if (url) {

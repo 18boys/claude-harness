@@ -197,7 +197,24 @@ class WsManager {
   }
 
   isDeviceOnline(sessionId: string): boolean {
-    return this.deviceClients.has(sessionId);
+    return this.deviceClients.has(sessionId) || this.simulatedOnline.has(sessionId);
+  }
+
+  // Simulated online devices set (for testing without a real RN SDK)
+  private simulatedOnline: Set<string> = new Set();
+
+  simulateDeviceOnline(sessionId: string): void {
+    this.simulatedOnline.add(sessionId);
+
+    // Lookup the user_id for this session so we can notify the dashboard
+    const db = getDb();
+    const session = db.prepare(
+      'SELECT user_id FROM device_sessions WHERE session_id = ?'
+    ).get(sessionId) as { user_id: number } | undefined;
+
+    if (session) {
+      this.broadcastToUser(session.user_id, { type: 'device_online', sessionId });
+    }
   }
 }
 

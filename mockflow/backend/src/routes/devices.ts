@@ -63,6 +63,30 @@ router.delete('/:sessionId', requireAuth, (req: AuthRequest, res: Response): voi
   res.json({ success: true });
 });
 
+// POST /api/devices/:sessionId/simulate-online - mark device as online for testing (no real RN SDK needed)
+router.post('/:sessionId/simulate-online', requireAuth, (req: AuthRequest, res: Response): void => {
+  const db = getDb();
+  const session = db.prepare(
+    'SELECT * FROM device_sessions WHERE session_id = ? AND user_id = ?'
+  ).get(req.params['sessionId'], req.userId!) as { session_id: string } | undefined;
+
+  if (!session) {
+    res.status(404).json({ error: 'Device not found' });
+    return;
+  }
+
+  // Mark the device as online in the WS manager so the devices list reflects it
+  wsManager.simulateDeviceOnline(session.session_id);
+
+  // Also update last_seen in the DB
+  db.prepare(
+    `UPDATE device_sessions SET last_seen = datetime('now'), updated_at = datetime('now')
+     WHERE session_id = ? AND user_id = ?`
+  ).run(req.params['sessionId'], req.userId!);
+
+  res.json({ success: true, session_id: session.session_id, is_online: true });
+});
+
 // PATCH /api/devices/:sessionId/name - rename device
 router.patch('/:sessionId/name', requireAuth, (req: AuthRequest, res: Response): void => {
   const { name } = req.body;

@@ -76,6 +76,8 @@ export const devicesApi = {
     post<{ sessionId: string; pairingToken: string; wsUrl: string; qrCode: string }>('/devices/pair', { name }),
   disconnect: (sessionId: string) => del(`/devices/${sessionId}`),
   rename: (sessionId: string, name: string) => patch(`/devices/${sessionId}/name`, { name }),
+  simulateOnline: (sessionId: string) =>
+    post<{ success: boolean; is_online: boolean }>(`/devices/${sessionId}/simulate-online`),
 };
 
 // ── Requests ──────────────────────────────────────────────────────────────
@@ -215,3 +217,10 @@ export function streamAiRequest(
 
   return () => controller.abort();
 }
+
+// ── Settings ──────────────────────────────────────────────────────────────
+export const settingsApi = {
+  get: () => get<{ exclusion_domains: string[] }>('/settings'),
+  updateExclusions: (domains: string[]) =>
+    put<{ exclusion_domains: string[] }>('/settings/exclusions', { domains }),
+};

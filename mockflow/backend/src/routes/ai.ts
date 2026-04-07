@@ -4,12 +4,35 @@ import { requireAuth, AuthRequest } from '../auth';
 import { getDb } from '../db';
 
 const router = Router();
-const anthropic = new Anthropic({
-  apiKey: process.env.ANTHROPIC_API_KEY || '',
-});
+
+// Check if API key is configured
+function isApiKeyConfigured(): boolean {
+  return !!process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim() !== '';
+}
+
+// Return SSE-formatted error when AI is not configured
+function sendAiUnconfiguredError(res: Response): void {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.write(`data: ${JSON.stringify({
+    type: 'error',
+    message: 'AI 功能未配置：请在后端 .env 文件中设置 ANTHROPIC_API_KEY。\n\n示例：\nANTHROPIC_API_KEY=sk-ant-api03-...',
+    code: 'AI_NOT_CONFIGURED',
+  })}\n\n`);
+  res.end();
+}
+
+// Lazy-init Anthropic client (only when API key is present)
+function getAnthropicClient(): Anthropic {
+  return new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
+}
 
 // POST /api/ai/generate-mock - generate mock scenarios from description
 router.post('/generate-mock', requireAuth, async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isApiKeyConfigured()) { sendAiUnconfiguredError(res); return; }
+
   const { description, url, method } = req.body;
 
   if (!description) {
@@ -46,6 +69,7 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
   res.setHeader('Access-Control-Allow-Origin', '*');
 
   try {
+    const anthropic = getAnthropicClient();
     const stream = anthropic.messages.stream({
       model: 'claude-3-5-sonnet-20241022',
       max_tokens: 2000,
@@ -78,6 +102,8 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
 
 // POST /api/ai/diagnose - diagnose anomalous requests
 router.post('/diagnose', requireAuth, async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isApiKeyConfigured()) { sendAiUnconfiguredError(res); return; }
+
   const { requestIds } = req.body;
 
   if (!Array.isArray(requestIds) || requestIds.length === 0) {
@@ -127,6 +153,7 @@ Be specific, technical, and actionable. Format your response with clear markdown
   res.setHeader('Access-Control-Allow-Origin', '*');
 
   try {
+    const anthropic = getAnthropicClient();
     const stream = anthropic.messages.stream({
       model: 'claude-3-5-sonnet-20241022',
       max_tokens: 2000,
@@ -156,6 +183,8 @@ Be specific, technical, and actionable. Format your response with clear markdown
 
 // POST /api/ai/generate-json - natural language to JSON
 router.post('/generate-json', requireAuth, async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isApiKeyConfigured()) { sendAiUnconfiguredError(res); return; }
+
   const { description, context } = req.body;
 
   if (!description) {
@@ -174,6 +203,7 @@ Return ONLY valid JSON, no explanation, no markdown fences. The JSON should be r
   res.setHeader('Access-Control-Allow-Origin', '*');
 
   try {
+    const anthropic = getAnthropicClient();
     const stream = anthropic.messages.stream({
       model: 'claude-3-5-sonnet-20241022',
       max_tokens: 1500,
@@ -202,6 +232,16 @@ Return ONLY valid JSON, no explanation, no markdown fences. The JSON should be r
     res.write(`data: ${JSON.stringify({ type: 'error', message })}\n\n`);
     res.end();
   }
+});
+
+// GET /api/ai/status - check if AI is configured
+router.get('/status', requireAuth, (_req, res: Response): void => {
+  res.json({
+    configured: isApiKeyConfigured(),
+    message: isApiKeyConfigured()
+      ? 'AI is ready'
+      : 'AI 功能未配置：请在后端 .env 文件中设置 ANTHROPIC_API_KEY',
+  });
 });
 
 export default router;
