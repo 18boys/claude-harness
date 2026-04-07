@@ -14,8 +14,8 @@ import rulesRouter from './routes/rules';
 import aiRouter from './routes/ai';
 import settingsRouter from './routes/settings';
 
-const API_PORT = parseInt(process.env.PORT || '8000');
-const PROXY_PORT = parseInt(process.env.PROXY_PORT || '8001');
+const API_PORT = parseInt(process.env.PORT || '9000');
+const PROXY_PORT = parseInt(process.env.PROXY_PORT || '9001');
 
 // ── Initialize database ──────────────────────────────────────────────────
 getDb(); // This triggers schema creation
@@ -24,7 +24,7 @@ getDb(); // This triggers schema creation
 const app = express();
 
 app.use(cors({
-  origin: ['http://localhost:3000', 'http://127.0.0.1:3000'],
+  origin: ['http://localhost:3100', 'http://127.0.0.1:3100'],
   credentials: true,
 }));
 app.use(express.json({ limit: '10mb' }));

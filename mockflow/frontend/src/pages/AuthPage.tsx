@@ -138,7 +138,7 @@ export default function AuthPage({ mode }: AuthPageProps) {
 
         {/* Dev hint */}
         <p className="text-center text-xs text-slate-600 mt-4">
-          Proxy server running at localhost:8001
+          Proxy server running at localhost:9001
         </p>
       </div>
     </div>

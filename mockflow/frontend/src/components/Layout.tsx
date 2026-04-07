@@ -29,7 +29,7 @@ export default function Layout() {
       if (destroyed) return;
       // Use dynamic hostname to support non-localhost deployments
       const wsHost = window.location.hostname;
-      const wsUrl = `ws://${wsHost}:8000/ws/dashboard?token=${token}`;
+      const wsUrl = `ws://${wsHost}:9000/ws/dashboard?token=${token}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
