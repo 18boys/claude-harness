@@ -5,8 +5,14 @@
 # ============================================================
 set -e
 
-PROMPT="$1"
-MAX_ITERATIONS="${MAX_ITERATIONS:-5}"
+CONTINUE_MODE=false
+if [ "$1" = "--continue" ] || [ "$1" = "-c" ]; then
+  CONTINUE_MODE=true
+  shift
+fi
+
+PROMPT="${1:-}"
+MAX_ITERATIONS="${MAX_ITERATIONS:-3}"
 PASS_THRESHOLD="${PASS_THRESHOLD:-7}"
 PORT="${PORT:-3000}"
 ARTIFACTS_DIR="artifacts"
@@ -32,9 +38,18 @@ check_dependencies() {
     exit 1
   fi
 
-  if [ -z "$PROMPT" ]; then
+  if [ "$CONTINUE_MODE" = true ]; then
+    if [ ! -f "$ARTIFACTS_DIR/spec.md" ]; then
+      log_error "--continue 模式需要已存在的 artifacts/spec.md，但未找到"
+      exit 1
+    fi
+    log_info "--continue 模式：跳过 Planner，使用已有 spec.md"
+    # 从 spec.md 恢复 PROMPT 摘要（仅用于日志显示）
+    PROMPT="$(head -1 "$ARTIFACTS_DIR/spec.md" | sed 's/^# //')"
+  elif [ -z "$PROMPT" ]; then
     log_error "请提供需求描述"
     echo "用法: $0 \"你的需求描述\""
+    echo "      $0 --continue        # 跳过 Planner，继续已有 spec.md"
     echo "示例: $0 \"构建一个带用户认证的任务管理系统\""
     exit 1
   fi
@@ -102,7 +117,7 @@ $(cat "$ARTIFACTS_DIR/qa-report.md")
 "
     fi
 
-    claude --print \
+    claude --print --dangerously-skip-permissions \
       --system-prompt "$(cat harness/prompts/generator.md)" \
       "${context}## 产品规格
 $(cat "$ARTIFACTS_DIR/spec.md")
@@ -114,14 +129,24 @@ $(cat "$ARTIFACTS_DIR/spec.md")
     log_success "Generator 完成"
 
     # ── 启动 Dev Server ───────────────────────────────────────
-    if [ -f "package.json" ]; then
-      log_info "启动开发服务器..."
+    # 动态查找 package.json（排除 node_modules），取第一个
+    local pkg_json
+    pkg_json=$(find . -name "package.json" \
+      -not -path "*/node_modules/*" \
+      -not -path "./harness/*" \
+      -not -path "./artifacts/*" \
+      -maxdepth 4 | head -1)
+
+    if [ -n "$pkg_json" ]; then
+      local pkg_dir
+      pkg_dir=$(dirname "$pkg_json")
+      log_info "启动开发服务器 (目录: $pkg_dir)..."
       # 杀掉上一轮的 dev server
       if [ -n "$dev_pid" ]; then
         kill "$dev_pid" 2>/dev/null || true
         sleep 2
       fi
-      npm run dev &
+      (cd "$pkg_dir" && npm run dev) &
       dev_pid=$!
       log_info "等待服务启动 (8秒)..."
       sleep 8
@@ -132,7 +157,7 @@ $(cat "$ARTIFACTS_DIR/spec.md")
     # ── Evaluator (新实例，避免自评偏差) ─────────────────────
     log_info "🔍 Running Evaluator (独立实例)..."
 
-    claude --print \
+    claude --print --dangerously-skip-permissions \
       --system-prompt "$(cat harness/prompts/evaluator.md)" \
       "## 产品规格（验收依据）
 $(cat "$ARTIFACTS_DIR/spec.md")
@@ -218,8 +243,12 @@ main() {
   echo ""
 
   check_dependencies
-  init_artifacts
-  run_planner
+  if [ "$CONTINUE_MODE" = true ]; then
+    log_info "继续模式：保留已有 artifacts，直接进入 Generator 循环"
+  else
+    init_artifacts
+    run_planner
+  fi
   run_generator_evaluator_loop
   generate_summary
 

@@ -186,6 +186,14 @@ router.post('/:id/versions', requireAuth, (req: AuthRequest, res: Response): voi
     return;
   }
 
+  // Normalize response_headers: accept both object and JSON string
+  let headersStr: string;
+  if (typeof response_headers === 'object' && response_headers !== null) {
+    headersStr = JSON.stringify(response_headers);
+  } else {
+    headersStr = response_headers;
+  }
+
   // Validate JSON body
   try {
     JSON.parse(response_body);
@@ -199,7 +207,7 @@ router.post('/:id/versions', requireAuth, (req: AuthRequest, res: Response): voi
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(
     Number(req.params['id']), req.userId!, name,
-    response_status, response_headers, response_body,
+    response_status, headersStr, response_body,
   );
 
   const version = db.prepare('SELECT * FROM mock_versions WHERE id = ?').get(result.lastInsertRowid);
@@ -229,6 +237,14 @@ router.put('/:id/versions/:vid', requireAuth, (req: AuthRequest, res: Response):
     }
   }
 
+  // Normalize response_headers: accept both object and JSON string
+  let headersStr: string | null = null;
+  if (response_headers !== undefined && response_headers !== null) {
+    headersStr = typeof response_headers === 'object'
+      ? JSON.stringify(response_headers)
+      : response_headers;
+  }
+
   db.prepare(`
     UPDATE mock_versions SET
       name = COALESCE(?, name),
@@ -238,7 +254,7 @@ router.put('/:id/versions/:vid', requireAuth, (req: AuthRequest, res: Response):
       updated_at = datetime('now')
     WHERE id = ?
   `).run(
-    name ?? null, response_status ?? null, response_headers ?? null, response_body ?? null,
+    name ?? null, response_status ?? null, headersStr, response_body ?? null,
     Number(req.params['vid']),
   );
 

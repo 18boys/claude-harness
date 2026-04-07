@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import path from 'path';
+import fs from 'fs';
 
 const DB_PATH = path.join(__dirname, '..', 'mockflow.db');
 
@@ -7,7 +8,20 @@ let db: Database.Database;
 
 export function getDb(): Database.Database {
   if (!db) {
-    db = new Database(DB_PATH);
+    try {
+      db = new Database(DB_PATH);
+    } catch (err: unknown) {
+      const sqliteErr = err as { code?: string };
+      // Handle orphaned WAL/SHM files from unclean shutdown (kill -9 etc.)
+      if (sqliteErr.code === 'SQLITE_IOERR_SHORT_READ' || sqliteErr.code === 'SQLITE_CORRUPT') {
+        console.warn('[db] Detected corrupt WAL/SHM files, cleaning up and retrying...');
+        fs.rmSync(DB_PATH + '-shm', { force: true });
+        fs.rmSync(DB_PATH + '-wal', { force: true });
+        db = new Database(DB_PATH);
+      } else {
+        throw err;
+      }
+    }
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     initializeSchema();

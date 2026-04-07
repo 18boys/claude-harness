@@ -86,9 +86,11 @@ router.post('/diagnose', requireAuth, async (req: AuthRequest, res: Response): P
   }
 
   const db = getDb();
-  const logs = requestIds.map((id: number) =>
-    db.prepare('SELECT * FROM request_logs WHERE id = ? AND user_id = ?').get(id, req.userId!)
-  ).filter(Boolean) as Record<string, unknown>[];
+  // Match logs by id AND (user_id matches OR user_id is null for anonymous proxy requests)
+  const logs = requestIds.map((id: number) => {
+    const log = db.prepare('SELECT * FROM request_logs WHERE id = ? AND (user_id = ? OR user_id IS NULL)').get(id, req.userId!);
+    return log;
+  }).filter(Boolean) as Record<string, unknown>[];
 
   if (logs.length === 0) {
     res.status(404).json({ error: 'No request logs found' });

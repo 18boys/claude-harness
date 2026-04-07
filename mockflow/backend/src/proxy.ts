@@ -28,18 +28,36 @@ interface MockVersion {
 }
 
 function matchUrlPattern(pattern: string, url: string, matchType: string): boolean {
-  const urlPath = url.split('?')[0];
-  const patternPath = pattern.split('?')[0];
+  // Extract just the pathname (and optional search) from the full URL
+  // e.g. "http://example.com/api/users/123?foo=bar" -> "/api/users/123"
+  let urlToMatch: string;
+  try {
+    const parsed = new URL(url);
+    urlToMatch = parsed.pathname;
+  } catch {
+    urlToMatch = url.split('?')[0];
+  }
+
+  // Also support pattern as full URL (e.g. "http://example.com/api/users/*")
+  let patternPath: string;
+  try {
+    const parsedPattern = new URL(pattern);
+    patternPath = parsedPattern.pathname;
+  } catch {
+    patternPath = pattern.split('?')[0];
+  }
 
   if (matchType === 'exact') {
-    return urlPath === patternPath || url === pattern;
+    // Support both full URL match and path-only match
+    return urlToMatch === patternPath || url === pattern;
   } else if (matchType === 'wildcard') {
     // Convert wildcard pattern to regex
     const regexStr = patternPath.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${regexStr}$`).test(urlPath);
+    return new RegExp(`^${regexStr}$`).test(urlToMatch);
   } else if (matchType === 'regex') {
     try {
-      return new RegExp(pattern).test(url);
+      // Try matching against both full URL and path
+      return new RegExp(pattern).test(url) || new RegExp(pattern).test(urlToMatch);
     } catch {
       return false;
     }
@@ -246,10 +264,14 @@ export function createProxyServer(): http.Server {
         mockId: mockMatch.version.id,
       });
 
-      if (userId) {
-        const db = getDb();
-        const log = db.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
-        await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+      {
+        const db2 = getDb();
+        const log = db2.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
+        if (userId) {
+          await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+        } else {
+          await wsManager.broadcastToAll({ type: 'new_request', log });
+        }
       }
       return;
     }
@@ -305,10 +327,16 @@ export function createProxyServer(): http.Server {
           ttfbMs,
         });
 
-        if (userId) {
-          const db = getDb();
-          const log = db.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
-          await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+        {
+          const db2 = getDb();
+          const log = db2.prepare('SELECT * FROM request_logs WHERE id = ?').get(logId);
+          if (userId) {
+            // Broadcast to the specific authenticated user
+            await wsManager.broadcastToUser(userId, { type: 'new_request', log });
+          } else {
+            // Anonymous request: broadcast to ALL authenticated dashboard users
+            await wsManager.broadcastToAll({ type: 'new_request', log });
+          }
         }
       });
     });

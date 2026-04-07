@@ -171,6 +171,31 @@ class WsManager {
     }
   }
 
+  // Broadcast to ALL authenticated dashboard users (for anonymous proxy requests)
+  async broadcastToAll(message: object) {
+    const json = JSON.stringify(message);
+    for (const [userId, clients] of this.dashboardClients.entries()) {
+      const dead: WebSocket[] = [];
+      for (const ws of clients) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(json);
+          } catch {
+            dead.push(ws);
+          }
+        } else {
+          dead.push(ws);
+        }
+      }
+      // Clean up dead connections
+      for (const ws of dead) {
+        const idx = clients.indexOf(ws);
+        if (idx !== -1) clients.splice(idx, 1);
+      }
+      void userId; // suppress unused warning
+    }
+  }
+
   isDeviceOnline(sessionId: string): boolean {
     return this.deviceClients.has(sessionId);
   }

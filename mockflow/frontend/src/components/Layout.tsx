@@ -18,41 +18,59 @@ export default function Layout() {
   const navigate = useNavigate();
   const wsRef = useRef<WebSocket | null>(null);
 
-  // Connect WebSocket for real-time updates
+  // Connect WebSocket for real-time updates with auto-reconnect
   useEffect(() => {
     if (!token) return;
 
-    const wsUrl = `ws://localhost:8000/ws/dashboard?token=${token}`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
+    let destroyed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'new_request') {
-          prependRequest(msg.log as RequestLog);
-        } else if (msg.type === 'device_online') {
-          updateDeviceStatus(msg.sessionId as string, true);
-        } else if (msg.type === 'device_offline') {
-          updateDeviceStatus(msg.sessionId as string, false);
-        }
-      } catch {
-        // ignore
-      }
-    };
+    function connect() {
+      if (destroyed) return;
+      // Use dynamic hostname to support non-localhost deployments
+      const wsHost = window.location.hostname;
+      const wsUrl = `ws://${wsHost}:8000/ws/dashboard?token=${token}`;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
 
-    ws.onclose = () => {
-      // Auto-reconnect after 3s
-      setTimeout(() => {
-        if (token && wsRef.current === ws) {
-          // Trigger re-render to reconnect
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'new_request') {
+            prependRequest(msg.log as RequestLog);
+          } else if (msg.type === 'device_online') {
+            updateDeviceStatus(msg.sessionId as string, true);
+          } else if (msg.type === 'device_offline') {
+            updateDeviceStatus(msg.sessionId as string, false);
+          }
+        } catch {
+          // ignore parse errors
         }
-      }, 3000);
-    };
+      };
+
+      ws.onclose = () => {
+        if (!destroyed) {
+          // Auto-reconnect after 3 seconds
+          reconnectTimer = setTimeout(() => {
+            connect();
+          }, 3000);
+        }
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    }
+
+    connect();
 
     return () => {
-      ws.close();
-      wsRef.current = null;
+      destroyed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
     };
   }, [token, prependRequest, updateDeviceStatus]);
 
